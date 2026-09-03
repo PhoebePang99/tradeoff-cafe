@@ -1,0 +1,264 @@
+@import "tailwindcss";
+
+/*
+  Tradeoff Café design tokens — "honest ledger on butcher paper".
+  Warm cream canvas, ink-black hairline borders, a single marigold accent
+  reserved for the primary action, slab-serif display type, mono numerals.
+  Single committed light theme (the brand is a sun-warmed light system).
+*/
+:root {
+  color-scheme: light;
+
+  /* Palette */
+  --cream: #fff6d2;        /* page canvas, warm cards */
+  --cream-deep: #fbefc2;   /* 2% darker cream for nested warm surfaces */
+  --marigold: #ffd801;     /* ONLY chromatic accent: primary CTA + "proposed" series */
+  --ink: #000000;          /* text, borders, structural outlines */
+  --bone: #ffffff;         /* card surfaces, reversed text */
+  --char: #666664;         /* secondary text, muted fills, "baseline" series */
+  --oat: #cccbc7;          /* neutral borders, quiet dividers */
+  --fawn: #dcdce6;         /* faint cool neutral for tertiary layers */
+
+  /* Semantic aliases (semantics are expressed by FORM, not hue) */
+  --canvas: var(--cream);
+  --surface: var(--bone);
+  --surface-warm: var(--cream);
+  --text: var(--ink);
+  --text-muted: var(--char);
+  --border: var(--ink);
+  --border-soft: var(--oat);
+  --accent: var(--marigold);
+
+  /* Chart series: baseline vs proposed. Never blue/green/red. */
+  --series-baseline: var(--char);
+  --series-baseline-soft: var(--oat);
+  --series-proposed: var(--marigold);
+  --series-ink: var(--ink);
+  --series-fawn: var(--fawn);
+
+  /* Radii */
+  --radius-card: 20px;
+  --radius-input: 16px;
+  --radius-pill: 9999px;
+
+  /* Elevation — floating UI only (menus, popovers) */
+  --shadow-float: 0 4px 12px 0 rgba(70, 58, 0, 0.1);
+
+  /* Fonts (populated by next/font variables in layout.tsx) */
+  --font-display: var(--font-display-slab), "Roboto Slab", "Zilla Slab", Georgia, serif;
+  --font-body: var(--font-body-sans), "DM Sans", Inter, system-ui, sans-serif;
+  --font-mono: var(--font-mono-dm), "DM Mono", "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@theme inline {
+  --color-cream: var(--cream);
+  --color-cream-deep: var(--cream-deep);
+  --color-marigold: var(--marigold);
+  --color-ink: var(--ink);
+  --color-bone: var(--bone);
+  --color-char: var(--char);
+  --color-oat: var(--oat);
+  --color-fawn: var(--fawn);
+
+  --font-display: var(--font-display);
+  --font-body: var(--font-body);
+  --font-mono: var(--font-mono);
+
+  --radius-card: var(--radius-card);
+  --radius-input: var(--radius-input);
+  --radius-pill: var(--radius-pill);
+}
+
+html {
+  background: var(--canvas);
+}
+
+body {
+  background: var(--canvas);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Display type: slab serif owns all headline territory */
+h1, h2, h3, .display {
+  font-family: var(--font-display);
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  line-height: 1.05;
+}
+
+h1 { font-size: 54px; line-height: 1.01; }
+h2 { font-size: 38px; line-height: 1.16; }
+h3 { font-size: 26px; line-height: 1.2; }
+
+@media (max-width: 720px) {
+  h1 { font-size: 38px; }
+  h2 { font-size: 30px; }
+  h3 { font-size: 22px; }
+}
+
+/* Ledger numerals */
+.num, .tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+/* ---- Component primitives (keep these; compose with Tailwind for layout) ---- */
+
+.card {
+  background: var(--surface);
+  border-radius: var(--radius-card);
+  padding: 24px;
+  border: 1px solid var(--border);
+}
+@media (min-width: 900px) {
+  .card { padding: 32px; }
+}
+
+.card-warm {
+  background: var(--surface-warm);
+  border-radius: var(--radius-card);
+  padding: 24px;
+  border: 1px solid transparent;
+}
+
+.card-ink {
+  background: var(--ink);
+  color: var(--bone);
+  border-radius: var(--radius-card);
+  padding: 24px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: var(--radius-pill);
+  padding: 12px 24px;
+  font-family: var(--font-body);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1;
+  border: 1.5px solid var(--ink);
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  transition: transform 80ms ease, background-color 120ms ease, opacity 120ms ease;
+  white-space: nowrap;
+}
+.btn:hover { background: rgba(0, 0, 0, 0.05); }
+.btn:active { transform: translateY(1px); }
+.btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+
+.btn-primary {
+  background: var(--marigold);
+  border-color: var(--ink);
+  color: var(--ink);
+  padding: 16px 32px;
+}
+.btn-primary:hover { background: #ffe14d; }
+
+.btn-ink {
+  background: var(--ink);
+  color: var(--bone);
+}
+.btn-ink:hover { background: #222; }
+
+.btn-sm { padding: 8px 16px; font-size: 14px; }
+
+.input {
+  background: var(--bone);
+  border: 1.5px solid var(--oat);
+  border-radius: var(--radius-input);
+  padding: 12px 16px;
+  font-family: var(--font-body);
+  font-size: 16px;
+  color: var(--ink);
+  width: 100%;
+  outline: none;
+  transition: border-color 120ms ease;
+}
+.input::placeholder { color: var(--char); }
+.input:focus { border-color: var(--ink); }
+.input:disabled { background: var(--cream-deep); color: var(--char); }
+/* A field holding figures or JSON is set in the ledger face. `.num` alone loses
+   to `.input` on source order, so the pairing has to say it. */
+.input.num, .input.tabular { font-family: var(--font-mono); }
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: var(--radius-pill);
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  background: var(--cream);
+  color: var(--ink);
+  border: 1px solid var(--ink);
+}
+.tag-ink { background: var(--ink); color: var(--bone); border-color: var(--ink); }
+.tag-accent { background: var(--marigold); color: var(--ink); border-color: var(--ink); }
+.tag-soft { background: transparent; color: var(--char); border-color: var(--oat); }
+
+.caption {
+  font-size: 12px;
+  letter-spacing: 0.016em;
+  text-transform: uppercase;
+  color: var(--char);
+  font-weight: 500;
+}
+
+.hairline { border-top: 1px solid var(--ink); }
+.hairline-soft { border-top: 1px solid var(--oat); }
+
+/* Range inputs on cream — ink track, marigold thumb */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 24px;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 3px;
+  background: var(--ink);
+  border-radius: 2px;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  margin-top: -9.5px;
+  border-radius: 50%;
+  background: var(--marigold);
+  border: 2px solid var(--ink);
+}
+input[type="range"]::-moz-range-track {
+  height: 3px;
+  background: var(--ink);
+  border-radius: 2px;
+}
+input[type="range"]::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--marigold);
+  border: 2px solid var(--ink);
+}
+input[type="range"]:disabled::-webkit-slider-thumb { background: var(--oat); }
+input[type="range"]:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 4px; }
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
