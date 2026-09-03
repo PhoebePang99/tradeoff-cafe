@@ -4,6 +4,8 @@ Deadline: **3 September 2026, 1:00 pm PT** (9:00 pm BST · 4 Sep 5:30 am ACST).
 After the deadline, leave the submitted repository and deployment unchanged
 until judging ends on 21 September; continue work in a fork.
 
+**Repository:** https://github.com/PhoebePang99/tradeoff-cafe (public, MIT).
+
 **Live URL:** https://tradeoff-cafe.vercel.app (Vercel project `tradeoff-cafe`, production; deployment-specific `*-phoebe-pangs-projects.vercel.app` links are protected and must not be used in the submission). Redeploy with `npx vercel deploy --prod --yes`.
 
 ## 1. Devpost description (draft)

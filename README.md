@@ -12,6 +12,7 @@ trading-week board and plain-English trade-offs.
 > effective date — see [docs/ASSUMPTIONS.md](docs/ASSUMPTIONS.md).
 
 **Live:** https://tradeoff-cafe.vercel.app (no sign-in; the sample café loads on first visit).
+**Source:** https://github.com/PhoebePang99/tradeoff-cafe
 
 ## Quick start
 
