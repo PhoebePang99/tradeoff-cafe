@@ -1,30 +1,31 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CafeSim, Customer, Staff, finance } from "@/sim/engine";
-import { Config, DAYPARTS, DAYS, DEFAULT_CONFIG, DayKey, Role, STREET, WAGES, WEATHER, arrivalsPerHour, dayInfo, fmtClock, fmtTime, money } from "@/sim/data";
-import { DayResult, summarise } from "@/sim/insights";
-import { LEGEND, VIEW, pick, render } from "@/sim/render";
-import Controls from "./Controls";
-import Metrics, { Snapshot } from "./Metrics";
-import { DayReport, SourcesSheet, WeekReport } from "./Report";
-import { Pill, Segmented } from "./ui";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { CafeSim, finance } from "@/sim/engine";
+import { Config, DAYS, DEFAULT_CONFIG, Role, STREET, WAGES, WEATHER, arrivalsPerHour, dayInfo, fmtClock, fmtTime, money } from "@/sim/data";
+import type { DayResult } from "@/sim/insights";
+import { Scenario, dayKey, describeChanges, runDay, samePlan } from "@/sim/scenario";
+import type { DragMode, HotspotId, PersonHit, Pointer, SceneApi } from "@/scene/CafeScene";
+import ConfigPanel, { HotspotCard, PanelTab } from "./Controls";
+import Insights, { Snapshot } from "./Insights";
+import { ResultsSheet, SourcesSheet, diffText } from "./Report";
+import { Button, Delta, Icon, Segmented } from "./ui";
+
+const CafeScene = lazy(() => import("@/scene/CafeScene"));
 
 const SPEEDS = [
-  { value: 20, label: "Slow" },
+  { value: 30, label: "0.5×" },
   { value: 60, label: "1×" },
-  { value: 120, label: "2×" },
-  { value: 300, label: "5×" },
+  { value: 180, label: "3×" },
+  { value: 600, label: "10×" },
 ];
+const STORE = "tradeoff.plans.v1";
 
 function snapshot(sim: CafeSim): Snapshot {
   const st = sim.stats;
-  const util = {} as Record<Role, number | null>;
+  const f = finance(sim);
   const onShift = {} as Record<Role, number>;
-  for (const r of ["barista", "foh", "kitchen"] as Role[]) {
-    util[r] = st.shiftSec[r] > 120 ? st.busySec[r] / st.shiftSec[r] : null;
-    onShift[r] = sim.staff.filter((s) => s.role === r && s.state !== "leaving").length;
-  }
+  for (const r of ["barista", "foh", "kitchen"] as Role[]) onShift[r] = sim.staff.filter((s) => s.role === r && s.state !== "leaving").length;
   let seatsUsed = 0;
   let waiting = 0;
   for (const c of sim.customers) {
@@ -35,37 +36,43 @@ function snapshot(sim: CafeSim): Snapshot {
     clock: sim.clock,
     t: sim.t,
     phase: sim.phase,
-    f: finance(sim),
+    takings: f.takings,
+    profit: f.profit,
     people: st.people,
     arrived: st.arrivedPeople,
-    coffees: st.sold.coffee,
-    plates: st.sold.meal,
-    pastries: st.sold.pastry,
-    pastryLeft: sim.pastryLeft,
-    pastryStock: sim.cfg.pastryStock,
+    avgWait: f.avgWait,
     queue: sim.queue.reduce((a, c) => a + c.size, 0),
     expectedWait: sim.expectedWaitMin(),
     waiting,
     seatsUsed,
     seats: sim.tables.reduce((a, t) => a + t.def.seats.length, 0),
     dirty: sim.tables.filter((t) => t.state === "dirty").length,
-    lost: { queue: st.lostQueue, gaveUp: st.lostGaveUp, noTable: st.lostNoTable },
-    util,
+    lost: f.lostPeople,
     onShift,
-    hours: st.hours.map((h) => ({ ...h })),
+    startH: sim.startT / 3600,
     openH: sim.openT / 3600,
     closeH: sim.closeT / 3600,
-    under5: st.waitUnder5,
+    queueSeries: st.queueSeries,
+    lastEvent: sim.log[sim.log.length - 1] ?? null,
   };
 }
 
-function describe(sim: CafeSim, hit: { kind: "staff"; s: Staff } | { kind: "cust"; c: Customer }): { title: string; body: string } {
+const over = (sim: CafeSim) => sim.phase === "done";
+
+/** Wind a day forward to clock time `t`, a second at a time like the forecast. */
+function wind(sim: CafeSim, t: number): CafeSim {
+  let guard = 0;
+  while (!over(sim) && sim.t < t && guard++ < 200000) sim.step(1);
+  return sim;
+}
+const simAt = (cfg: Config, t: number) => wind(new CafeSim(cfg), t);
+
+function describe(sim: CafeSim, hit: PersonHit): { title: string; body: string } {
   if (hit.kind === "staff") {
     const s = hit.s;
     const who = s.isOwner ? `You, ${s.role === "foh" ? "on the register" : "on the machine"}` : WAGES[s.role].label;
     const t = s.task;
-    const doing =
-      s.state === "arriving" ? "Arriving for a shift" : s.state === "leaving" ? "Heading home" : !t ? "Free right now" : t.type === "order" ? "Taking an order" : t.type === "coffee" ? "Making coffee" : t.type === "meal" ? (t.step <= 2 ? "Prepping a plate" : t.step <= 4 ? "Cooking" : "Plating up") : t.type === "deliver" ? "Running an order to a table" : "Clearing a table";
+    const doing = s.state === "arriving" ? "Arriving for a shift" : s.state === "leaving" ? "Heading home" : !t ? "Free right now" : t.type === "order" ? "Taking an order" : t.type === "coffee" ? "Making coffee" : t.type === "meal" ? (t.step <= 2 ? "Prepping a plate" : t.step <= 4 ? "Cooking" : "Plating up") : t.type === "deliver" ? "Running an order to a table" : "Clearing a table";
     const busy = s.shiftSec > 120 ? ` Busy ${Math.round((s.busySec / s.shiftSec) * 100)}% of the shift.` : "";
     return { title: who, body: doing + "." + busy };
   }
@@ -78,377 +85,509 @@ function describe(sim: CafeSim, hit: { kind: "staff"; s: Staff } | { kind: "cust
   return { title: who, body };
 }
 
+const noop = () => () => {};
+
 export default function Simulator() {
+  const mounted = useSyncExternalStore(
+    noop,
+    () => true,
+    () => false,
+  );
   const [cfg, setCfg] = useState<Config>(DEFAULT_CONFIG);
-  const [sim, setSim] = useState(() => new CafeSim(DEFAULT_CONFIG));
-  const [snap, setSnap] = useState<Snapshot>(() => snapshot(sim));
+  const [applied, setApplied] = useState<Config>(DEFAULT_CONFIG);
+  const [baseline, setBaseline] = useState<Config>(DEFAULT_CONFIG);
+  const [saved, setSaved] = useState<Scenario[]>([]);
+  const [firstSim] = useState(() => new CafeSim(DEFAULT_CONFIG));
+  const simRef = useRef<CafeSim>(firstSim);
+  const [snap, setSnap] = useState<Snapshot>(() => snapshot(firstSim));
   const [playing, setPlaying] = useState(true);
   const [speed, setSpeed] = useState(60);
-  const [results, setResults] = useState<Partial<Record<DayKey, DayResult>>>({});
-  const [modal, setModal] = useState<null | { kind: "day"; day: DayKey } | { kind: "week" } | { kind: "sources" }>(null);
-  const [weekBusy, setWeekBusy] = useState(false);
+  const [forecast, setForecast] = useState<{ key: string; plan: DayResult; base: DayResult } | null>(null);
+  const [left, setLeft] = useState<PanelTab | null>(null);
+  const [right, setRight] = useState(false);
+  const [modal, setModal] = useState<null | "results" | "sources">(null);
+  const [mode, setMode] = useState<DragMode>("rotate");
   const [tip, setTip] = useState<null | { x: number; y: number; title: string; body: string }>(null);
-  const [logTail, setLogTail] = useState(sim.log.slice(-3));
+  const [pop, setPop] = useState<null | { id: HotspotId; x: number; y: number }>(null);
 
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
-  const live = useRef({ playing, speed, scale: 1, reported: null as CafeSim | null, mouse: null as null | { x: number; y: number } });
+  const live = useRef({ playing, speed, applied });
   useEffect(() => {
-    live.current.playing = playing;
-    live.current.speed = speed;
-  }, [playing, speed]);
-
-  // fit the canvas to its stage
+    live.current = { playing, speed, applied };
+  }, [playing, speed, applied]);
+  const api = useRef<SceneApi | null>(null);
+  const stage = useRef<HTMLDivElement>(null);
+  const pointer = useRef<Pointer>({ pos: null, onPerson: () => {} });
   useEffect(() => {
-    const el = stageRef.current!;
-    const cv = canvasRef.current!;
-    const fit = () => {
-      const r = el.getBoundingClientRect();
-      const css = Math.max(0.3, Math.min(r.width / VIEW.w, r.height / VIEW.h));
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      cv.style.width = `${VIEW.w * css}px`;
-      cv.style.height = `${VIEW.h * css}px`;
-      cv.width = Math.round(VIEW.w * css * dpr);
-      cv.height = Math.round(VIEW.h * css * dpr);
-      live.current.scale = css * dpr;
+    pointer.current.onPerson = (hit, x, y) => {
+      if (!hit) return setTip((p) => (p ? null : p));
+      const d = describe(simRef.current, hit);
+      setTip((p) => (p && p.title === d.title && p.body === d.body && Math.abs(p.x - x) < 3 && Math.abs(p.y - y) < 3 ? p : { x, y, ...d }));
     };
-    fit();
-    const ro = new ResizeObserver(fit);
-    ro.observe(el);
-    return () => ro.disconnect();
   }, []);
 
-  // the clock
+  // ---------------------------------------------------- saved plans
+
+  const loaded = useRef(false);
+  useEffect(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORE) ?? "null");
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- read once after hydration
+      if (raw?.baseline?.roster) setBaseline({ ...DEFAULT_CONFIG, ...raw.baseline, day: DEFAULT_CONFIG.day });
+      if (Array.isArray(raw?.saved)) setSaved(raw.saved.filter((s: Scenario) => s?.cfg?.roster && s.name));
+    } catch {
+      // storage is unavailable inside some embeds; plans then last for the session
+    }
+    loaded.current = true;
+  }, []);
+  useEffect(() => {
+    if (!loaded.current) return;
+    try {
+      localStorage.setItem(STORE, JSON.stringify({ baseline, saved }));
+    } catch {}
+  }, [baseline, saved]);
+
+  // -------------------------------------------------- full-day forecast
+
+  const cache = useRef(new Map<string, DayResult>());
+  const getDay = useCallback((c: Config): DayResult => {
+    const key = dayKey(c);
+    let r = cache.current.get(key);
+    if (!r) {
+      if (cache.current.size > 150) cache.current.clear();
+      cache.current.set(key, (r = runDay(c)));
+    }
+    return r;
+  }, []);
+
+  const wantKey = `${dayKey(applied)}#${dayKey({ ...baseline, day: applied.day })}`;
+  useEffect(() => {
+    const id = setTimeout(() => setForecast({ key: wantKey, plan: getDay(applied), base: getDay({ ...baseline, day: applied.day }) }), 0);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- wantKey covers applied and baseline
+  }, [wantKey, getDay]);
+
+  // ------------------------------------------------------- the replay
+
   useEffect(() => {
     let raf = 0;
     let last = performance.now();
+    let acc = 0;
     let lastSnap = 0;
     const frame = (now: number) => {
       const L = live.current;
+      const sim = simRef.current;
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
-      if (L.playing || sim.phase === "done") {
-        let left = dt * (sim.phase === "done" ? 60 : L.speed);
-        while (left > 0) {
-          const s = Math.min(1, left);
-          sim.step(s);
-          left -= s;
-        }
+      if (sim.phase === "done") sim.step(dt * 60);
+      else if (L.playing) {
+        // whole seconds only, so the replay matches the forecast to the dollar
+        acc += dt * L.speed;
+        let n = Math.floor(acc);
+        acc -= n;
+        while (n-- > 0 && !over(sim)) sim.step(1);
       }
-      const cv = canvasRef.current;
-      const ctx = cv?.getContext("2d");
-      if (ctx) render(ctx, sim, L.scale);
-      if (now - lastSnap > 220) {
+      if (now - lastSnap > 200) {
         lastSnap = now;
         setSnap(snapshot(sim));
-        setLogTail(sim.log.slice(-3));
-        if (L.mouse && cv) {
-          const css = cv.clientWidth / VIEW.w;
-          const hit = pick(sim, L.mouse.x / css, L.mouse.y / css);
-          setTip(hit ? { x: L.mouse.x, y: L.mouse.y, ...describe(sim, hit) } : null);
-        }
-        if (sim.phase === "done" && L.reported !== sim) {
-          L.reported = sim;
-          const r = summarise(sim);
-          setResults((p) => ({ ...p, [r.day]: r }));
-          setModal({ kind: "day", day: r.day });
-        }
+        if (sim.phase === "done" && L.playing) setPlaying(false);
       }
       raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(raf);
-  }, [sim]);
-
-  const restart = useCallback((c: Config) => {
-    setSim(new CafeSim(c));
-    setPlaying(true);
-    setModal(null);
   }, []);
 
-  const change = useCallback(
-    (next: Config) => {
-      setCfg(next);
-      if (next.day !== cfg.day || next.openAt !== cfg.openAt || sim.phase === "done") restart(next);
-      else sim.setConfig(next);
-    },
-    [cfg, sim, restart],
-  );
+  const seek = useCallback((t: number) => {
+    const sim = simRef.current;
+    if (!over(sim) && t >= sim.t) wind(sim, t);
+    else simRef.current = simAt(live.current.applied, t);
+    setSnap(snapshot(simRef.current));
+  }, []);
 
-  const runWeek = () => {
-    setWeekBusy(true);
-    setPlaying(false);
-    setTimeout(() => {
-      const out: Partial<Record<DayKey, DayResult>> = {};
-      for (const d of DAYS) {
-        const s = new CafeSim({ ...cfg, day: d.key });
-        s.runToEnd();
-        out[d.key] = summarise(s);
-      }
-      setResults(out);
-      setWeekBusy(false);
-      setModal({ kind: "week" });
-    }, 30);
+  // a changed plan replays the same moment of the day under the new settings
+  const firstRun = useRef(true);
+  useEffect(() => {
+    if (firstRun.current) {
+      firstRun.current = false;
+      return;
+    }
+    const prev = simRef.current;
+    const ended = over(prev);
+    simRef.current = simAt(applied, ended ? 0 : prev.t);
+    setSnap(snapshot(simRef.current));
+    if (ended) setPlaying(true);
+  }, [applied]);
+
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const change = useCallback((next: Config) => {
+    setCfg(next);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setApplied(next), 160);
+  }, []);
+
+  const restart = () => {
+    simRef.current = new CafeSim(applied);
+    setSnap(snapshot(simRef.current));
+    setPlaying(true);
   };
 
-  const day = dayInfo(sim.cfg.day);
-  const phaseLabel = snap.phase === "setup" ? `Setting up, doors open ${fmtTime(sim.cfg.openAt)}` : snap.phase === "open" ? `Open until ${fmtTime(sim.closeT / 3600)}` : snap.phase === "closing" ? "Doors closed, last orders" : "Closed";
-  const weekDone = DAYS.filter((d) => results[d.key]).length;
-  const weekProfit = DAYS.reduce((a, d) => a + (results[d.key]?.f.profit ?? 0), 0);
+  // ------------------------------------------------------------ derived
+
+  const edited = !samePlan(cfg, baseline);
+  const changes = useMemo(() => (edited ? describeChanges(baseline, cfg) : []), [edited, baseline, cfg]);
+  const fresh = forecast && forecast.key === wantKey && cfg === applied ? forecast : null;
+  const shown = forecast;
+  const done = snap.phase === "done";
+  const phaseLabel = snap.phase === "setup" ? `Setting up, doors open ${fmtTime(snap.openH)}` : snap.phase === "open" ? `Open until ${fmtTime(snap.closeH)}` : snap.phase === "closing" ? "Doors closed, last orders" : "Closed for the day";
+
+  const conditions = `${applied.weather !== "sunny" ? `, ${WEATHER[applied.weather].label.toLowerCase()}` : ""}${applied.street !== "normal" ? `, ${STREET[applied.street].label.toLowerCase()}` : ""}`;
+  const finding = shown ? (shown.plan.insights.find((i) => i.tone === "bad") ?? shown.plan.insights[0]) : undefined;
+  const recent = snap.lastEvent && snap.t - snap.lastEvent.t < 900 && !done ? snap.lastEvent : null;
+
+  const tiles: { label: string; value: string; delta: string | null; better: boolean; sub: string }[] = shown
+    ? [
+        { label: "Revenue", value: money(shown.plan.f.takings), delta: diffText(shown.plan.f.takings - shown.base.f.takings, "money"), better: shown.plan.f.takings > shown.base.f.takings, sub: `${money(snap.takings)} by ${snap.clock}` },
+        { label: "Operating profit", value: money(shown.plan.f.profit), delta: diffText(shown.plan.f.profit - shown.base.f.profit, "money"), better: shown.plan.f.profit > shown.base.f.profit, sub: `${money(snap.profit)} by ${snap.clock}` },
+        { label: "Customers", value: String(shown.plan.people), delta: diffText(shown.plan.people - shown.base.people, "count"), better: shown.plan.people > shown.base.people, sub: `${snap.people} served by ${snap.clock}` },
+        { label: "Average wait", value: `${shown.plan.f.avgWait.toFixed(1)}m`, delta: diffText(shown.plan.f.avgWait - shown.base.f.avgWait, "min"), better: shown.plan.f.avgWait < shown.base.f.avgWait, sub: snap.people ? `${snap.avgWait.toFixed(1)} min so far` : "No orders yet" },
+      ]
+    : [
+        { label: "Revenue", value: "–", delta: null, better: true, sub: "" },
+        { label: "Operating profit", value: "–", delta: null, better: true, sub: "" },
+        { label: "Customers", value: "–", delta: null, better: true, sub: "" },
+        { label: "Average wait", value: "–", delta: null, better: true, sub: "" },
+      ];
 
   return (
-    <div className="flex min-h-screen flex-col lg:h-screen lg:overflow-hidden">
-      <header className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-ink bg-cream px-4 py-2.5">
+    <div className="flex h-screen min-h-[620px] flex-col overflow-hidden bg-canvas">
+      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-line bg-paper px-4 py-2">
         <div className="flex items-baseline gap-3">
-          <h1 className="slab text-[22px] leading-none">Tradeoff Cafe Live</h1>
-          <span className="hidden text-[13px] text-char sm:inline">Paperbark Coffee, a 26-seat corner cafe in Surry Hills</span>
+          <div className="text-[17px] font-semibold tracking-[-0.02em]">tradeoff.</div>
+          <h1 className="text-[13px] text-char">
+            <span className="hidden lg:inline">Workspace / </span>
+            <span className="text-ink">Surry Hills café</span>
+          </h1>
         </div>
-        <div className="ml-auto flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1" aria-label="This week so far">
-            {DAYS.map((d) => {
-              const r = results[d.key];
-              const current = d.key === sim.cfg.day;
-              return (
-                <button
-                  key={d.key}
-                  onClick={() => (r ? setModal({ kind: "day", day: d.key }) : change({ ...cfg, day: d.key }))}
-                  title={r ? `${d.long}: ${money(r.f.profit)} left for you. Open the report.` : `Run ${d.long}`}
-                  className={`rounded-xl border px-2 py-1 text-center leading-tight ${current ? "border-ink bg-marigold" : r ? "border-ink bg-white hover:bg-marigold" : "border-ink/30 bg-transparent hover:border-ink"}`}
-                >
-                  <div className="text-[11px] font-bold">{d.short}</div>
-                  <div className={`num text-[11px] ${r && r.f.profit < 0 ? "text-bad" : ""}`}>{r ? money(r.f.profit) : "–"}</div>
-                </button>
-              );
-            })}
+        <div className="flex items-center gap-2">
+          <div className="hidden md:block">
+            <Segmented label="Day of the week" size="sm" value={cfg.day} onChange={(v) => change({ ...cfg, day: v })} options={DAYS.map((d) => ({ value: d.key, label: d.short }))} />
           </div>
-          {weekDone > 1 && (
-            <button onClick={() => setModal({ kind: "week" })} className="num rounded-xl border border-ink bg-white px-2 py-1 text-[11px] leading-tight hover:bg-marigold" title="Open the week report">
-              <div className="font-sans font-bold">{weekDone === 7 ? "Week" : `${weekDone} days`}</div>
-              {money(weekProfit)}
-            </button>
-          )}
-          <Pill onClick={runWeek} disabled={weekBusy} title="Runs all seven days at once with the current settings">
-            {weekBusy ? "Running the week" : "Run the whole week"}
-          </Pill>
-          <button onClick={() => setModal({ kind: "sources" })} className="text-[13px] underline decoration-marigold decoration-[3px] underline-offset-2 hover:bg-marigold">
-            Where the numbers come from
-          </button>
+          <select aria-label="Day of the week" value={cfg.day} onChange={(e) => change({ ...cfg, day: e.target.value as Config["day"] })} className="rounded-full border border-oat bg-white px-2 py-1 text-[12.5px] md:hidden">
+            {DAYS.map((d) => (
+              <option key={d.key} value={d.key}>
+                {d.long}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="ghost" size="sm" icon="info" title="Where the numbers come from" onClick={() => setModal("sources")} />
+          <Button icon="sliders" pressed={left === "plan"} onClick={() => setLeft(left === "plan" ? null : "plan")}>
+            Configure
+          </Button>
+          <Button variant="primary" icon="chart" onClick={() => setModal("results")} title="This plan against your baseline, for the day and the whole week">
+            Compare
+          </Button>
         </div>
       </header>
 
-      <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[304px_minmax(0,1fr)_344px]">
-        <aside className="thin-scroll order-2 border-ink lg:order-1 lg:overflow-y-auto lg:border-r" aria-label="Settings">
-          <Controls cfg={cfg} onChange={change} />
-        </aside>
-
-        <section className="order-1 flex min-h-0 min-w-0 flex-col lg:order-2" aria-label="The cafe floor">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 pt-3">
-            <div>
-              <div className="slab num-clock text-[34px] leading-none">
-                <span className="num font-[inherit]" style={{ fontFamily: "inherit" }}>
-                  {snap.clock}
-                </span>
-              </div>
-              <div className="mt-0.5 text-[12.5px] text-char">
-                {day.long}, {WEATHER[sim.cfg.weather].label.toLowerCase()}
-                {sim.cfg.street !== "normal" ? `, ${STREET[sim.cfg.street].label.toLowerCase()}` : ""}. {phaseLabel}.
-              </div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line bg-paper px-4 pb-1.5 pt-2.5" aria-label="Time of day">
+        <div className="flex items-center gap-2.5">
+          <button onClick={() => (done ? restart() : setPlaying((p) => !p))} aria-label={done ? "Replay the day" : playing ? "Pause" : "Play"} className="grid h-9 w-9 place-items-center rounded-full bg-ink text-white hover:bg-black">
+            <Icon name={done ? "restart" : playing ? "pause" : "play"} size={16} fill={!done} />
+          </button>
+          <div className="w-[172px]">
+            <div className="num text-[20px] font-semibold leading-none tracking-[-0.01em]">
+              {snap.clock.replace(/(am|pm)/, " $1")}
+              <span className="ml-1.5 text-[12.5px] font-normal text-char">{dayInfo(applied.day).long}</span>
             </div>
-            <div className="ml-auto flex flex-wrap items-center gap-2">
-              <Pill primary onClick={() => (snap.phase === "done" ? restart(cfg) : setPlaying((p) => !p))}>{snap.phase === "done" ? "Run the day again" : playing ? "Pause" : "Play"}</Pill>
-              <Segmented label="Speed" value={speed} onChange={setSpeed} options={SPEEDS} />
-              <Pill
-                disabled={snap.phase === "done"}
-                onClick={() => {
-                  sim.runToEnd();
-                  setSnap(snapshot(sim));
-                }}
-                title="Jump straight to the end-of-day report"
-              >
-                Skip to close
-              </Pill>
-              <Pill onClick={() => restart(cfg)} title="Start this day again from set-up">
-                Restart
-              </Pill>
+            <div className="mt-1 truncate text-[11.5px] text-char" title={phaseLabel + conditions}>
+              {phaseLabel}
+              {conditions}
+            </div>
+          </div>
+        </div>
+        <div className="order-last w-full md:order-none md:w-auto md:min-w-0 md:flex-1">
+          <Timeline day={applied.day} snap={snap} onSeek={seek} hours={shown?.plan.hours} />
+        </div>
+        <div className="ml-auto flex items-center">
+          <button onClick={() => setSpeed(SPEEDS[(SPEEDS.findIndex((s) => s.value === speed) + 1) % SPEEDS.length].value)} className="num rounded-full px-2 py-1 text-[12.5px] text-char hover:bg-ink/5 hover:text-ink" title="Change the playback speed">
+            {SPEEDS.find((s) => s.value === speed)?.label} speed
+          </button>
+          <Button variant="ghost" size="sm" icon="skip" title="Skip to close" disabled={done} onClick={() => seek(1e9)} />
+        </div>
+      </div>
+
+      <dl className={`grid grid-cols-2 border-b border-line bg-paper md:grid-cols-4 ${fresh ? "" : "[&_dd]:opacity-50"}`} aria-label="Full-day forecast for this plan">
+        {tiles.map((t, i) => (
+          <div key={t.label} className={`px-4 py-2 ${i > 0 ? "md:border-l" : ""} ${i % 2 ? "border-l" : ""} ${i > 1 ? "border-t md:border-t-0" : ""} border-line`}>
+            <dt className="flex items-baseline justify-between text-[12px] text-char">
+              {t.label}
+              {i === 0 && <span className="text-[11px] text-oat">full-day forecast</span>}
+              {i === 2 && shown && shown.plan.f.lostPeople > 0 && <span className="num text-[11px] text-bad">{shown.plan.f.lostPeople} walk away</span>}
+            </dt>
+            <dd className="mt-0.5 flex items-center gap-2 transition-opacity">
+              <span className="num text-[21px] font-semibold leading-tight tracking-[-0.01em]">{t.value}</span>
+              {edited && t.delta && <Delta text={t.delta} better={t.better} />}
+            </dd>
+            <div className="num text-[11.5px] text-char">{t.sub || " "}</div>
+          </div>
+        ))}
+      </dl>
+
+      <main className="relative flex min-h-0 flex-1">
+        {left && (
+          <aside className="absolute inset-y-0 left-0 z-20 w-[min(328px,90vw)] border-r border-line bg-paper shadow-xl lg:static lg:shadow-none" aria-label="Settings">
+            <ConfigPanel cfg={cfg} onChange={change} getDay={getDay} tab={left} setTab={setLeft} onClose={() => setLeft(null)} onSources={() => setModal("sources")} />
+          </aside>
+        )}
+
+        <section
+          ref={stage}
+          className="relative min-w-0 flex-1 overflow-hidden bg-stage"
+          aria-label={`The café at ${snap.clock}: ${snap.queue} in line, ${snap.seatsUsed} seated, ${snap.people} served so far.`}
+          onPointerMove={(e) => {
+            const r = stage.current!.getBoundingClientRect();
+            pointer.current.pos = { x: e.clientX - r.left, y: e.clientY - r.top };
+          }}
+          onPointerLeave={() => {
+            pointer.current.pos = null;
+            setTip(null);
+          }}
+        >
+          {mounted && (
+            <Suspense fallback={<div className="absolute inset-0 grid place-items-center text-[13px] text-char">Building the café…</div>}>
+              <div className={`absolute inset-0 ${mode === "pan" ? "cursor-grab active:cursor-grabbing" : ""}`}>
+                <CafeScene simRef={simRef} tables={applied.tables} machineGroups={applied.machineGroups} mode={mode} api={api} pointer={pointer} onPick={(id, x, y) => setPop({ id, x, y })} />
+              </div>
+            </Suspense>
+          )}
+
+          <div className="pointer-events-none absolute inset-x-3 top-3 flex items-start justify-between gap-2">
+            <div className="pointer-events-auto flex gap-1.5">
+              {!left && (
+                <>
+                  <Button icon="bulb" size="sm" onClick={() => setLeft("ideas")} title="Common changes and what each would do to profit">
+                    What if…
+                  </Button>
+                  <span className="hidden sm:block">
+                    <Button icon="panelLeft" size="sm" onClick={() => setLeft("assumptions")}>
+                      Assumptions
+                    </Button>
+                  </span>
+                </>
+              )}
+            </div>
+            <div className="flex min-w-0 flex-col items-center gap-1.5">
+              {edited && (
+                <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-line bg-paper py-1 pl-3.5 pr-1 text-[12.5px] shadow-sm" title={changes.map((c) => `${c.label}: ${c.from} → ${c.to}`).join("\n")}>
+                  <span className="truncate">
+                    {changes.length === 1 ? `${changes[0].label}: ${changes[0].from} → ${changes[0].to}` : `${changes.length} changes from baseline`}
+                  </span>
+                  {fresh && <Delta text={`${diffText(fresh.plan.f.profit - fresh.base.f.profit, "money") ?? "$0"} profit`} better={Math.abs(fresh.plan.f.profit - fresh.base.f.profit) < 1 ? null : fresh.plan.f.profit > fresh.base.f.profit} />}
+                  <Button size="sm" variant="ghost" icon="undo" onClick={() => change({ ...baseline, day: cfg.day })} title="Go back to the baseline">
+                    Undo
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => setModal("results")}>
+                    Compare
+                  </Button>
+                </div>
+              )}
+              {done && (
+                <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-line bg-paper py-1 pl-3.5 pr-1 text-[12.5px] shadow-sm">
+                  <span>The day is done.</span>
+                  {!edited && (
+                    <Button size="sm" variant="primary" onClick={() => setModal("results")}>
+                      See results
+                    </Button>
+                  )}
+                  <Button size="sm" variant="ghost" icon="restart" title="Replay the day" onClick={restart} />
+                </div>
+              )}
+            </div>
+            <div className="pointer-events-auto">
+              {!right && (
+                <button onClick={() => setRight(true)} className="inline-flex h-7 max-w-[300px] items-center gap-1.5 rounded-full border border-oat bg-paper px-2.5 text-[12.5px] font-medium leading-none hover:border-ink" title="Open insights">
+                  {finding && <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${finding.tone === "bad" ? "bg-bad" : finding.tone === "good" ? "bg-green" : "bg-oat"}`} />}
+                  <span className="hidden truncate lg:inline">{finding?.title ?? "Insights"}</span>
+                  <span className="lg:hidden">Insights</span>
+                  <Icon name="panelRight" size={14} />
+                </button>
+              )}
             </div>
           </div>
 
-          <div
-            ref={stageRef}
-            className="relative min-h-[300px] flex-1 overflow-hidden"
-            style={{ aspectRatio: undefined }}
-            onMouseMove={(e) => {
-              const cv = canvasRef.current!;
-              const r = cv.getBoundingClientRect();
-              live.current.mouse = { x: e.clientX - r.left, y: e.clientY - r.top };
-            }}
-            onMouseLeave={() => {
-              live.current.mouse = null;
-              setTip(null);
-            }}
-          >
-            <div className="absolute inset-0 grid place-items-center">
-              <div className="relative">
-                <canvas ref={canvasRef} role="img" aria-label={`Live view of the cafe floor at ${snap.clock}: ${snap.queue} in line, ${snap.seatsUsed} seated, ${snap.people} served so far.`} />
-                {tip && (
-                  <div className="pointer-events-none absolute z-10 w-[210px] rounded-xl border border-ink bg-white px-2.5 py-1.5 text-[12px] leading-snug" style={{ left: Math.max(0, tip.x - 105), top: tip.y + 14 }}>
-                    <div className="font-bold">{tip.title}</div>
-                    <div className="text-char">{tip.body}</div>
-                  </div>
-                )}
-              </div>
+          {tip && !pop && (
+            <div className="pointer-events-none absolute z-10 w-[210px] rounded-xl border border-line bg-paper px-2.5 py-1.5 text-[12px] leading-snug shadow-md" style={{ left: Math.max(4, tip.x - 105), top: tip.y + 18 }}>
+              <div className="font-semibold">{tip.title}</div>
+              <div className="text-char">{tip.body}</div>
             </div>
-            <Legend />
-            {!playing && snap.phase !== "done" && (
-              <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 rounded-full border border-ink bg-white px-3 py-1 text-[12.5px] font-bold">Paused. Change anything, then press play.</div>
-            )}
-          </div>
+          )}
 
-          <div className="border-t border-ink/15 px-4 pb-3 pt-2">
-            <Timeline sim={sim} snap={snap} />
-            <ul className="mt-1.5 flex min-h-[18px] flex-wrap gap-x-5 gap-y-0.5 text-[12px]" aria-live="polite">
-              {[...logTail].reverse().map((e, i) => (
-                <li key={`${e.t}-${e.text}`} className={`${i === 0 ? "" : "text-char"} ${e.tone === "bad" && i === 0 ? "text-bad" : ""}`}>
-                  <span className="num mr-1.5 text-char">{fmtClock(e.t)}</span>
-                  {e.text}
-                </li>
-              ))}
-            </ul>
+          <div className="pointer-events-none absolute inset-x-3 bottom-3 flex items-end justify-between gap-3">
+            <p className={`hidden w-[220px] text-[11.5px] leading-snug xl:block ${recent?.tone === "bad" ? "text-bad" : "text-char"}`} aria-live="polite">
+              {recent ? `${fmtClock(recent.t)} ${recent.text}` : "Click the machine, counter, kitchen, a table or the street to change it."}
+            </p>
+            <div className="pointer-events-auto mx-auto flex items-center gap-0.5 rounded-full border border-line bg-paper/95 p-1 shadow-sm xl:mx-0">
+              <Button variant="ghost" size="sm" icon="move" pressed={mode === "pan"} onClick={() => setMode("pan")} title="Drag to pan">
+                Pan
+              </Button>
+              <Button variant="ghost" size="sm" icon="orbit" pressed={mode === "rotate"} onClick={() => setMode("rotate")} title="Drag to rotate">
+                Rotate
+              </Button>
+              <span className="mx-1 h-4 w-px bg-line" />
+              <Button variant="ghost" size="sm" icon="minus" title="Zoom out" onClick={() => api.current?.zoom(1 / 1.3)} />
+              <Button variant="ghost" size="sm" icon="plus" title="Zoom in" onClick={() => api.current?.zoom(1.3)} />
+              <Button variant="ghost" size="sm" icon="left" title="Turn the model left" onClick={() => api.current?.rotate(-Math.PI / 4)} />
+              <Button variant="ghost" size="sm" icon="right" title="Turn the model right" onClick={() => api.current?.rotate(Math.PI / 4)} />
+              <Button variant="ghost" size="sm" icon="home" title="Reset the view" onClick={() => api.current?.reset()} />
+            </div>
+            <span className="hidden w-[220px] xl:block" />
           </div>
         </section>
 
-        <aside className="thin-scroll order-3 border-ink lg:overflow-y-auto lg:border-l" aria-label="How the day is going">
-          <Metrics s={snap} />
-        </aside>
+        {right && (
+          <aside className="absolute inset-y-0 right-0 z-20 w-[min(340px,90vw)] border-l border-line bg-paper shadow-xl lg:static lg:shadow-none" aria-label="Insights">
+            <Insights r={shown?.plan ?? null} s={snap} onClose={() => setRight(false)} />
+          </aside>
+        )}
       </main>
 
-      {modal?.kind === "day" && results[modal.day] && (
-        <DayReport
-          r={results[modal.day]!}
+      {pop && (
+        <div className="fixed inset-0 z-40" onClick={() => setPop(null)}>
+          <div className="absolute" style={{ left: Math.max(12, Math.min(pop.x - 150, (typeof window === "undefined" ? 1200 : window.innerWidth) - 312)), top: Math.max(12, Math.min(pop.y + 16, (typeof window === "undefined" ? 800 : window.innerHeight) - 360)) }} onClick={(e) => e.stopPropagation()}>
+            <HotspotCard
+              id={pop.id}
+              cfg={cfg}
+              onChange={change}
+              onClose={() => setPop(null)}
+              onMore={() => {
+                setLeft(pop.id === "street" ? "assumptions" : "plan");
+                setPop(null);
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {modal === "results" && (
+        <ResultsSheet
+          cfg={cfg}
+          baseline={baseline}
+          saved={saved}
+          getDay={getDay}
           onClose={() => setModal(null)}
-          onReplay={() => {
-            const c = { ...cfg, day: modal.day };
-            setCfg(c);
-            restart(c);
-          }}
-          onNext={() => {
-            const next = DAYS[(DAYS.findIndex((x) => x.key === modal.day) + 1) % 7].key;
-            const c = { ...cfg, day: next };
-            setCfg(c);
-            restart(c);
-          }}
+          onSave={(name) => setSaved((p) => [...p.slice(-3), { id: `${Date.now()}`, name, cfg }])}
+          onRemove={(id) => setSaved((p) => p.filter((s) => s.id !== id))}
+          onLoad={(c) => change({ ...c, day: cfg.day })}
+          onSetBaseline={() => setBaseline(cfg)}
+          onRevert={() => change({ ...baseline, day: cfg.day })}
         />
       )}
-      {modal?.kind === "week" && <WeekReport days={results} onClose={() => setModal(null)} onOpenDay={(d) => setModal({ kind: "day", day: d })} />}
-      {modal?.kind === "sources" && <SourcesSheet onClose={() => setModal(null)} />}
+      {modal === "sources" && <SourcesSheet onClose={() => setModal(null)} />}
     </div>
   );
 }
 
-function Dot({ body, apron, ring }: { body: string; apron?: string; ring?: boolean }) {
-  return (
-    <span className="relative inline-block h-[13px] w-[11px] rounded-t-full rounded-b-[3px] border border-ink align-[-2px]" style={{ background: body }}>
-      {apron && <span className="absolute inset-x-[2px] bottom-0 top-[5px] rounded-t-[1px] border border-b-0 border-ink" style={{ background: apron }} />}
-      {ring && <span className="absolute -top-[5px] left-1/2 h-[6px] w-[6px] -translate-x-1/2 rounded-full border border-ink bg-white" />}
-    </span>
-  );
-}
-
-function Legend() {
-  const item = "flex items-center gap-1.5 whitespace-nowrap";
-  return (
-    <div className="absolute bottom-2 left-3 hidden max-w-[330px] flex-wrap gap-x-3 gap-y-1 rounded-2xl border border-ink/25 bg-cream/90 px-3 py-2 text-[11.5px] md:flex">
-      <span className={item}>
-        <Dot body={LEGEND.takeaway} /> Takeaway
-      </span>
-      <span className={item}>
-        <Dot body={LEGEND.dinein} /> Dining in
-      </span>
-      <span className={item}>
-        <Dot body="#ffd801" apron="#141412" /> You
-      </span>
-      <span className={item}>
-        <Dot body="#1e1e1c" apron="#ffd801" /> Barista
-      </span>
-      <span className={item}>
-        <Dot body="#1e1e1c" apron="#fff" /> Floor
-      </span>
-      <span className={item}>
-        <Dot body="#fff" /> Cook
-      </span>
-      <span className={item}>
-        <i className="inline-block h-2 w-2 rounded-full border border-ink" style={{ background: LEGEND.good }} />
-        <i className="inline-block h-2 w-2 rounded-full border border-ink" style={{ background: LEGEND.warn }} />
-        <i className="inline-block h-2 w-2 rounded-full border border-ink" style={{ background: LEGEND.bad }} />
-        How long they have waited
-      </span>
-    </div>
-  );
-}
-
-/** The day at a glance: expected footfall, the line so far, and the roster. */
-function Timeline({ sim, snap }: { sim: CafeSim; snap: Snapshot }) {
+/** The day at a glance: expected footfall, the line so far, and a playhead you can drag. */
+function Timeline({ day, snap, onSeek, hours }: { day: Config["day"]; snap: Snapshot; onSeek: (t: number) => void; hours?: { lost: number }[] }) {
   const Wd = 1000;
-  const H = 58;
-  const t0 = sim.startT / 3600;
-  const t1 = sim.closeT / 3600 + 0.4;
+  const H = 44;
+  const t0 = snap.startH;
+  const t1 = snap.closeH + 0.4;
   const x = (h: number) => ((h - t0) / (t1 - t0)) * Wd;
-  const type = sim.dayType;
+  const type = dayInfo(day).type;
   const curve = useMemo(() => {
     const pts: [number, number][] = [];
     for (let h = snap.openH; h <= snap.closeH + 1e-6; h += 0.25) pts.push([h, arrivalsPerHour(type, h)]);
     return pts;
   }, [type, snap.openH, snap.closeH]);
   const max = Math.max(60, ...curve.map((p) => p[1]));
-  const y = (v: number) => H - 14 - (v / max) * (H - 18);
-  const area = `M${x(snap.openH)},${H - 14} ` + curve.map(([h, v]) => `L${x(h).toFixed(1)},${y(v).toFixed(1)}`).join(" ") + ` L${x(snap.closeH)},${H - 14} Z`;
-  const q = sim.stats.queueSeries;
+  const y = (v: number) => H - 2 - (v / max) * (H - 10);
+  const top = curve.map(([h, v], i) => `${i ? "L" : "M"}${x(h).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const area = `${top} L${x(snap.closeH)},${H} L${x(snap.openH)},${H} Z`;
+  const q = snap.queueSeries;
   let line = "";
-  for (let i = 0; i < q.length; i += 2) {
-    const h = t0 + i / 60;
-    line += `${line ? "L" : "M"}${x(h).toFixed(1)},${(H - 14 - Math.min(1, (q[i] ?? 0) / 14) * (H - 18)).toFixed(1)} `;
-  }
+  for (let i = 0; i < q.length; i += 2) line += `${line ? "L" : "M"}${x(t0 + i / 60).toFixed(1)},${(H - 2 - Math.min(1, (q[i] ?? 0) / 14) * (H - 10)).toFixed(1)} `;
   const ticks: number[] = [];
-  for (let h = Math.ceil(t0); h <= t1; h++) ticks.push(h);
+  for (let h = Math.ceil(t0); h <= t1; h++) if (h % 2 === 0) ticks.push(h);
   const now = Math.min(t1, snap.t / 3600);
-  const parts = DAYPARTS.map((dp, i) => {
-    const from = Math.max(snap.openH, i === 0 ? 0 : DAYPARTS[i - 1].until);
-    const to = Math.min(snap.closeH, dp.until);
-    const r = sim.cfg.roster[dp.key];
-    return { key: dp.key, from, to, text: [r.barista && `${r.barista} barista${r.barista > 1 ? "s" : ""}`, r.foh && `${r.foh} floor`, r.kitchen && `${r.kitchen} cook${r.kitchen > 1 ? "s" : ""}`].filter(Boolean).join(", ") || "owner only" };
-  }).filter((p) => p.to > p.from);
+  const nowY = y(now >= snap.openH && now <= snap.closeH ? arrivalsPerHour(type, now) : 0);
+
+  const walkouts: [number, number][] = [];
+  (hours ?? []).forEach((v, h) => {
+    if (v.lost > 0 && h + 0.5 > t0 && h + 0.5 < t1) walkouts.push([h, v.lost]);
+  });
+
+  const box = useRef<HTMLDivElement>(null);
+  const pending = useRef<number | null>(null);
+  const drag = (e: React.PointerEvent) => {
+    const r = box.current!.getBoundingClientRect();
+    const h = t0 + Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (t1 - t0);
+    if (pending.current === null) requestAnimationFrame(() => {
+      if (pending.current !== null) onSeek(pending.current * 3600);
+      pending.current = null;
+    });
+    pending.current = h;
+  };
+
   return (
     <div>
-      <svg viewBox={`0 0 ${Wd} ${H}`} className="block h-[58px] w-full" preserveAspectRatio="none" role="img" aria-label="Expected footfall through the day with the line length so far">
-        <path d={area} fill="#ffd801" stroke="#000" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-        {parts.slice(1).map((p) => (
-          <line key={p.key} x1={x(p.from)} x2={x(p.from)} y1={2} y2={H - 14} stroke="#000" strokeDasharray="3 3" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-        ))}
-        {line && <path d={line} fill="none" stroke="#c22a1c" strokeWidth="1.75" vectorEffect="non-scaling-stroke" />}
-        <line x1={0} x2={Wd} y1={H - 14} y2={H - 14} stroke="#000" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-        <rect x={x(now) - 1} y={0} width={2} height={H - 14} fill="#000" />
-      </svg>
-      <div className="relative h-[15px] text-[10.5px] text-char">
-        {ticks.map((h) => (
-          <span key={h} className="num absolute -translate-x-1/2" style={{ left: `${(x(h) / Wd) * 100}%`, top: -13 }}>
-            {((h + 11) % 12) + 1}
-            {h === 12 ? "pm" : ""}
+      <div
+        ref={box}
+        role="slider"
+        tabIndex={0}
+        aria-label="Time of day"
+        aria-valuemin={Math.round(t0 * 60)}
+        aria-valuemax={Math.round(t1 * 60)}
+        aria-valuenow={Math.round(now * 60)}
+        aria-valuetext={snap.clock}
+        className="relative cursor-ew-resize touch-none"
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag(e);
+        }}
+        onPointerMove={(e) => e.buttons === 1 && drag(e)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight") onSeek(snap.t + 900);
+          if (e.key === "ArrowLeft") onSeek(Math.max(t0 * 3600, snap.t - 900));
+        }}
+      >
+        <svg viewBox={`0 0 ${Wd} ${H}`} className="block h-[44px] w-full" preserveAspectRatio="none" aria-hidden>
+          <path d={area} fill="#e3ece5" />
+          <path d={top} fill="none" stroke="#4c7a5c" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+          {line && <path d={line} fill="none" stroke="#b4472f" strokeWidth="1.25" vectorEffect="non-scaling-stroke" opacity="0.85" />}
+          <line x1={0} x2={Wd} y1={H - 0.5} y2={H - 0.5} stroke="#e2dfd7" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+          <line x1={x(now)} x2={x(now)} y1={0} y2={H} stroke="#2a2927" strokeDasharray="3 3" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+        </svg>
+        {walkouts.map(([h, n]) => (
+          <span key={h} className="num pointer-events-none absolute top-0 -translate-x-1/2 rounded-full bg-bad-soft px-1 text-[10px] font-medium leading-[14px] text-bad" style={{ left: `${(x(h + 0.5) / Wd) * 100}%` }} title={`${n} walked away around ${fmtTime(h)}`}>
+            −{n}
           </span>
         ))}
-        {parts.map((p) => (
-          <span key={p.key} className="absolute truncate text-center text-ink" style={{ left: `${(x(p.from) / Wd) * 100}%`, width: `${((x(p.to) - x(p.from)) / Wd) * 100}%`, top: 1 }}>
-            {p.text}
-          </span>
-        ))}
+        <span className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-paper bg-ink" style={{ left: `${(x(now) / Wd) * 100}%`, top: `${(nowY / H) * 100}%` }} />
       </div>
-      <div className="mt-0.5 flex gap-4 text-[11px] text-char">
-        <span>
-          <i className="mr-1 inline-block h-2 w-3 border border-ink bg-marigold align-[-1px]" />
-          People expected through the door
-        </span>
-        <span>
-          <i className="mr-1 inline-block h-[2px] w-3 bg-bad align-middle" />
-          Length of the line
+      <div className="relative mt-1 h-[15px] text-[10.5px] text-char">
+        {ticks.map((h) => (
+          <span key={h} className="num absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${(x(h) / Wd) * 100}%` }}>
+            {((h + 11) % 12) + 1} {h >= 12 ? "pm" : "am"}
+          </span>
+        ))}
+        <span className="absolute right-0 hidden gap-3 bg-paper pl-2 sm:flex">
+          <span>
+            <i className="mr-1 inline-block h-[2px] w-3 bg-green align-middle" />
+            People expected
+          </span>
+          <span>
+            <i className="mr-1 inline-block h-[2px] w-3 bg-bad align-middle" />
+            Length of the line
+          </span>
+          {walkouts.length > 0 && (
+            <span>
+              <i className="mr-1 inline-block h-2 w-2 rounded-full bg-bad-soft align-middle ring-1 ring-bad/40" />
+              Walked away
+            </span>
+          )}
         </span>
       </div>
     </div>

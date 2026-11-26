@@ -1,8 +1,14 @@
-# Tradeoff Cafe Live
+# tradeoff. Café operations
 
-A visual, agent-based simulation of a Surry Hills cafe. Watch one trading day
-play out on an isometric floor plan: staff arrive, customers queue, order, wait,
-sit, and leave, and the numbers an owner cares about update as it happens.
+A digital twin of a Surry Hills café, for trying a business decision before
+making it for real. Change the roster, prices, opening hours or seating and see
+what it does to revenue, operating profit, customers served and wait times,
+next to a baseline.
+
+The café itself is a 3D model you can rotate, zoom and pan. Staff and customers
+move through it as an agent-based simulation plays out one trading day. Click
+the espresso machine, register, pastry case, kitchen, a table, the front sign
+or the street to change the settings that belong to it.
 
 It is the visual companion to
 [tradeoff-cafe](https://github.com/PhoebePang99/tradeoff-cafe) and reuses that
@@ -17,7 +23,7 @@ npm run dev        # http://localhost:3000
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 19 checks: calibration against the Surry Hills data, the ledger adding up, and each condition moving the numbers the right way |
+| `npm test` | 24 checks: calibration against the Surry Hills data, the ledger adding up, and each condition moving the numbers the right way |
 | `npm run sim:week` | Runs a week and a handful of scenarios with no rendering and prints the results |
 | `npm run sim:compare -- /path/to/tradeoff-cafe` | Runs the original Tradeoff Cafe engine and this one side by side |
 | `npm run build:artifact` | Bundles the whole simulator into one HTML file, `dist/tradeoff-cafe-live.html` |
@@ -25,7 +31,7 @@ npm run dev        # http://localhost:3000
 ## As an artifact or plugin
 
 `npm run build:artifact` produces a single self-contained HTML file (about
-325 kB) with no server and no Next.js. Open it in a browser, publish it as an
+1.6 MB, most of it three.js) with no server and no Next.js. Open it in a browser, publish it as an
 artifact, or embed it in a plugin. It mounts the same `Simulator` component the
 Next.js page renders, from `src/artifact/main.tsx`.
 
@@ -47,18 +53,28 @@ dollars differ, but the shape agrees. Averaged over several seeds:
 Margins are before the owner is paid in both columns. The two disagree most on
 closing early, because this cafe's last hour is quieter than Marrickville's.
 
+## Planning with scenarios
+
+- The four numbers across the top are the **full-day forecast** for the current
+  plan. As soon as a setting differs from the baseline, each shows the change.
+- **Compare** runs the day and the whole week and lays the plan next to the
+  baseline: revenue, operating profit, margin, customers, walk-aways, wait
+  time, wages and paid hours, plus a ledger and what changed.
+- **Save as a scenario** keeps a plan as another column to compare. **Make this
+  the baseline** moves the reference point. Both are kept in the browser.
+- Who arrives, when, and what they want is drawn from its own random stream,
+  separate from how long service takes. Every plan therefore faces the same
+  crowd, so a difference is the decision and not luck.
+- Changing a setting replays the same moment of the day under the new plan.
+  Drag the timeline to move through the day.
+
 ## What you can change
 
-- The day of the week, opening and closing times
-- Weather, street conditions (event, roadworks, a new rival) and foot traffic
-- The roster by part of day, and whether the owner works the register or machine
-- Menu prices, table count, espresso machine size, pastry order, rent and bills
-
-Most changes apply to the running day. Changing the day or opening time starts
-the day again. Who arrives, when, and what they want is drawn from its own
-random stream, separate from how long service takes. Re-running a day with a
-different roster therefore faces the same crowd, so the difference you see is
-the roster and not luck.
+- Your plan: opening and closing times, the roster by part of day, whether the
+  owner works the register or machine, menu prices, table count, espresso
+  machine size and the pastry order
+- Assumptions: the day of the week, weather, street conditions (event,
+  roadworks, a new rival), foot traffic, rent and bills
 
 ## How it is put together
 
@@ -68,17 +84,22 @@ the roster and not luck.
 | `src/sim/layout.ts` | Floor plan and pathfinding |
 | `src/sim/engine.ts` | The simulation: `new CafeSim(config)`, `step(dt)`, `finance(sim)` |
 | `src/sim/insights.ts` | End-of-day summary and plain-English findings |
-| `src/sim/render.ts` | Isometric canvas renderer |
-| `src/components/` | React interface: controls, live metrics, reports |
+| `src/sim/scenario.ts` | Run a plan headlessly, total it, and describe how two plans differ |
+| `src/scene/` | The 3D café: three.js through React Three Fiber. Procedural geometry and canvas-painted materials, so there are no model or image files |
+| `src/components/` | React interface: settings, insights, scenario comparison |
 
-Everything under `src/sim` is framework-free TypeScript, and the components use
-no Next.js APIs. The only Next-specific code is font loading in
+Everything under `src/sim` is framework-free TypeScript, and the scene and
+components use no Next.js APIs. The only Next-specific code is font loading in
 `src/app/layout.tsx`. That keeps the door open to bundling the simulator as a
 single-file artifact or a plugin for Claude or another tool.
 
+The scene only reads the simulation. The replay advances it in whole seconds,
+the same way the forecast does, so a day watched to the end lands on the
+forecast figures exactly.
+
 ## Where the numbers come from
 
-The in-app "Where the numbers come from" sheet lists each source. In short:
+The in-app "Where the numbers come from" sheet (the info button, top right) lists each source. In short:
 Surry Hills cafe-for-sale listings for weekly takings, coffee volume and rent;
 ATO small business benchmarks for the cost bands; the Restaurant Industry Award
 for wages; and modelling assumptions from the original project for service

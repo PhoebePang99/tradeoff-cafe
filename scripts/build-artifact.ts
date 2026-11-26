@@ -36,10 +36,10 @@ async function main() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tradeoff Cafe Live</title>
+<title>tradeoff. Café operations</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Bitter:wght@500;800&family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet">
-<style>:root{--font-display:"Bitter";--font-sans:"DM Sans";--font-mono:"DM Mono"}</style>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>:root{--font-sans:"Geist"}</style>
 <style>${css}</style>
 </head>
 <body>
