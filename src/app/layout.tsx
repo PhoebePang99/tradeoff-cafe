@@ -1,38 +1,21 @@
 import type { Metadata } from "next";
-import { Roboto_Slab, DM_Sans, DM_Mono } from "next/font/google";
+import { Geist } from "next/font/google";
 import "./globals.css";
 
-const displaySlab = Roboto_Slab({
-  variable: "--font-display-slab",
-  subsets: ["latin"],
-  weight: ["500", "800"],
-});
-
-const bodySans = DM_Sans({
-  variable: "--font-body-sans",
-  subsets: ["latin"],
-  weight: ["400", "500", "700"],
-});
-
-const monoDm = DM_Mono({
-  variable: "--font-mono-dm",
-  subsets: ["latin"],
-  weight: ["400", "500"],
-});
+// The font is the only Next-specific piece; everything under src/sim,
+// src/scene and src/components reads it through a CSS variable with system
+// fallbacks.
+const sans = Geist({ variable: "--font-sans", subsets: ["latin"] });
 
 export const metadata: Metadata = {
-  title: "Tradeoff Café",
-  description:
-    "Scenario simulator for Australian café owners: test prices, rosters, hours and prep levels against your current trading week before you change anything for real.",
+  title: "tradeoff. Café operations",
+  description: "A digital twin of a Surry Hills café. Try a roster, price or opening-hours change and see what it does to revenue, profit and wait times before you make it for real.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html
-      lang="en-AU"
-      className={`${displaySlab.variable} ${bodySans.variable} ${monoDm.variable} h-full antialiased`}
-    >
-      <body className="min-h-full flex flex-col">{children}</body>
+    <html lang="en" className={sans.variable}>
+      <body>{children}</body>
     </html>
   );
 }
